@@ -6,7 +6,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
-from . import core, scheduler, stock
+from . import core, repairs, scheduler, stock
 from .db import connect, init
 
 
@@ -54,6 +54,14 @@ def _routes():
     route("POST", r"/reports/(?P<rid>\d+)/correction",
           lambda c, b, rid: core.correct_report(
               c, int(rid), b["crew"], b["start"], b["end"]))
+    # ------------------------------------------------ repair work orders
+    route("POST", r"/repairs", lambda c, b: repairs.create_repair(c, b))
+    route("POST", r"/repairs/(?P<oid>\d+)/prep",
+          lambda c, b, oid: repairs.confirm_prep(c, int(oid), b))
+    route("GET", r"/repairs",
+          lambda c, b: repairs.list_repairs(c, b.get("status")))
+    route("GET", r"/repairs/(?P<oid>\d+)",
+          lambda c, b, oid: repairs.repair_detail(c, int(oid)))
     # ------------------------------------------------ pigment stock / traceability
     route("POST", r"/stock/inbound", lambda c, b: stock.inbound(c, b))
     route("POST", r"/stock/mix", lambda c, b: stock.mix(c, b))

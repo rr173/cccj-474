@@ -136,8 +136,23 @@ def _place_group(conn, chunk, now, deadline, shift_ids, plan, done_index, layer_
 
 def schedule(conn, now, deadline, shift_ids, max_cells, layer_minutes=None):
     deadline = deadline if deadline is not None else _INF
+    # cells with an unfinished repair order are off-limits to ordinary
+    # scheduling until the order is completed
+    repair_cells = {(r["x"], r["y"]) for r in conn.execute(
+        "SELECT rc.x, rc.y FROM repair_cells rc JOIN repairs r ON r.id=rc.repair_id"
+        " WHERE r.status='open'").fetchall()}
+    blocked_rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM layers WHERE status!='done' ORDER BY seq, id").fetchall()
+        if (r["x"], r["y"]) in repair_cells]
+    blocked_by_repair = [{
+        "layer_id": l["id"], "x": l["x"], "y": l["y"], "label": l["label"],
+        "repair_id": conn.execute(
+            "SELECT r.id FROM repairs r JOIN repair_cells rc ON rc.repair_id=r.id"
+            " WHERE rc.x=? AND rc.y=? AND r.status='open' LIMIT 1",
+            (l["x"], l["y"])).fetchone()["id"]} for l in blocked_rows]
     planned = [dict(r) for r in conn.execute(
-        "SELECT * FROM layers WHERE status!='done' ORDER BY seq, id").fetchall()]
+        "SELECT * FROM layers WHERE status!='done' ORDER BY seq, id").fetchall()
+        if (r["x"], r["y"]) not in repair_cells]
     done_index = {}
     for r in conn.execute("SELECT * FROM layers WHERE status='done'").fetchall():
         done_index[(r["x"], r["y"], r["label"])] = dict(r)
@@ -169,4 +184,5 @@ def schedule(conn, now, deadline, shift_ids, max_cells, layer_minutes=None):
             conflicts.append(res["conflict"])
             missing.extend(l["id"] for l in chunk)
     return {"ok": not conflicts, "segments": segments,
-            "conflicts": conflicts, "missing_layer_ids": missing}
+            "conflicts": conflicts, "missing_layer_ids": missing,
+            "blocked_by_repair": blocked_by_repair}

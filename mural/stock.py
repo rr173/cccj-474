@@ -337,7 +337,21 @@ def _draw_voucher_tx(conn, b):
         raise ApiError(409, "layer_not_traceable", {"layer_id": layer_id})
     if layer["status"] == "done":
         raise ApiError(409, "already_done", {"layer_id": layer_id})
-    if layer["claimed_by"] != crew:
+    if layer["status"] == "repair":
+        # a stripped traceable layer: the responsible repair crew may draw a
+        # fresh, repair-only voucher against the same planned layer
+        from . import repairs
+        rl = conn.execute(
+            "SELECT * FROM repair_layers WHERE layer_id=? AND status='stripped'"
+            " ORDER BY repair_id LIMIT 1", (layer_id,)).fetchone()
+        if rl is None:
+            raise ApiError(409, "layer_not_in_open_repair", {"layer_id": layer_id})
+        repair = conn.execute("SELECT * FROM repairs WHERE id=?",
+                              (rl["repair_id"],)).fetchone()
+        if repair["crew"] != crew:
+            raise ApiError(403, "not_repair_crew",
+                           {"layer_id": layer_id, "repair_crew": repair["crew"]})
+    elif layer["claimed_by"] != crew:
         raise ApiError(403, "layer_not_claimed_by_crew",
                        {"layer_id": layer_id, "claimed_by": layer["claimed_by"]})
     if material_id not in json.loads(layer["materials"]):
@@ -493,10 +507,13 @@ def report_dispatch(conn, body, layer_id):
     if layer is None:
         raise ApiError(404, "no_layer", {"layer_id": layer_id})
     traced = bool(layer["traceable"]) or body.get("voucher_id") is not None
-    if not traced:
+    repair_layer = layer["status"] == "repair"
+    if not traced and not repair_layer:
         return core.report_layer(
             conn, layer_id, body["crew"], body["start"], body["end"],
             body["material_id"])
+    # traceable reports, voucher-bearing reports and repair re-coats all use
+    # the request-number idempotent path and settle atomically
     return run_idempotent(conn, "trace_report", body, lambda c: core._report_layer_tx(
         c, layer_id, body["crew"], body["start"], body["end"],
         body["material_id"], body.get("voucher_id")))
@@ -670,11 +687,15 @@ def recall_detail(conn, recall_id):
                 "voucher_id": v["id"], "layer_id": v["layer_id"],
                 "x": layer["x"], "y": layer["y"], "label": layer["label"],
                 "report_id": v["report_id"],
+                "on_wall": bool(rep["on_wall"]),
+                "stripped_by_repair_id":
+                    rep["repair_id"] if not rep["on_wall"] else None,
                 "report": None if rep is None else {
                     "crew": rep["crew"], "start_min": rep["start_min"],
                     "end_min": rep["end_min"], "material_id": rep["material_id"],
-                    "corrected": bool(rep["corrected"])},
-                "reinspect": True,
+                    "corrected": bool(rep["corrected"]),
+                    "kind": rep["kind"]},
+                "reinspect": bool(rep["on_wall"]),
                 "sources": _voucher_sources(conn, v["id"])})
     return {"recall": dict(r), "batch_id": batch_id,
             "containers": containers,
@@ -683,13 +704,16 @@ def recall_detail(conn, recall_id):
 
 
 def reinspection_list(conn):
-    """Coated layers whose fixed material sources hit any active recall."""
+    """Coated layers whose fixed material sources hit any active recall and
+    that are still on the wall (stripped historical actuals are excluded)."""
     rows = conn.execute(
         "SELECT DISTINCT v.id voucher_id, v.layer_id, v.report_id FROM vouchers v"
         " JOIN voucher_sources vs ON vs.voucher_id=v.id"
         " JOIN supplier_batches b ON b.id=vs.batch_id"
         " JOIN recalls r ON r.supplier=b.supplier AND r.batch_no=b.batch_no"
-        " WHERE r.active=1 AND v.status='settled' ORDER BY v.id").fetchall()
+        " JOIN reports rp ON rp.id=v.report_id"
+        " WHERE r.active=1 AND v.status='settled' AND rp.on_wall=1"
+        " ORDER BY v.id").fetchall()
     out = []
     for row in rows:
         layer = conn.execute("SELECT * FROM layers WHERE id=?",

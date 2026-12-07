@@ -12,6 +12,7 @@ python3 -m unittest discover -s tests   # 测试
 python3 examples/relay_demo.py          # 示例一：本地多色带接力
 python3 examples/late_reschedule_demo.py# 示例二：迟到重排/修正/冲突
 python3 examples/recall_trace_demo.py   # 示例三：混料部分召回/退料/已用补报
+python3 examples/repair_demo.py         # 示例四：修复工单(保留底层/补回两层/订正旧报告)
 ```
 
 ## 规则要点
@@ -42,8 +43,41 @@ python3 examples/recall_trace_demo.py   # 示例三：混料部分召回/退料/
 | POST `/segments/{id}/claim` | 班组领单（唯一认领/过期待处置，回执） |
 | POST `/layers/{id}/report` | 实际回报（校验覆涂窗与色带窗，回执） |
 | POST `/reports/{id}/correction` | 局部耗时修正（仅原回报人，回执+重核） |
-| POST `/schedule` | 入参 `now/deadline/shift_ids/max_cells/layer_minutes`；<br>返回可完整执行的作业段序列（即迟延后的可行续接），<br>不可完整排时 `ok:false` 并列出 `conflicts` 与 `missing_layer_ids` |
+| POST `/repairs` | 修复工单：登记实际剥除分钟/负责班组/逐格最下层与最表层报告号（回执） |
+| POST `/repairs/{id}/prep` | 负责班组逐格确认底面准备完成分钟（回执） |
+| GET `/repairs`, `/repairs/{id}` | 修复单清单、修复单进度（逐格剥除/补回/凭据状态） |
+| POST `/schedule` | 入参 `now/deadline/shift_ids/max_cells/layer_minutes`；<br>返回可完整执行的作业段序列（即迟延后的可行续接），<br>不可完整排时 `ok:false` 并列出 `conflicts` 与 `missing_layer_ids`；<br>`blocked_by_repair` 列出因未完修复单暂不可安排的层 |
 | GET `/wall/state`, `/receipts/{id}` | 墙面状态、回执查询 |
+
+## 起皮修复工单
+
+- 工长一次登记实际剥除分钟、负责班组，以及每个目标格要铲掉的**最下层**
+  （`lowest_layer_id` 或 `lowest_layer_label`）和剥除前**最表层实涂报告号**
+  `top_report_id`。两份报告都必须是本格仍在墙上的实涂，最表层报告须与当时
+  墙面一致，剥除分钟不得早于任一待铲涂层的有效完工时间。
+- 任一格条件不符（无此格/最下层不在墙/报告不在墙或非本格/最表层与现状不符/
+  剥除早于完工/有未结普通认领/有未结取料凭据/另有未完修复单）即**整单拒绝**，
+  返回 `409 repair_rejected` 与每个冲突格的 `reason`，不落任何状态。
+- 受理后指定层及其上方现存涂层一同移出墙面（计划层回到 `repair` 待补状态），
+  更低的完好层继续留墙，未涂过的计划层保持 `planned`。原实涂报告、回执与已用
+  材料继续可查（`reports.on_wall=0`、`/wall/state` 的 `stripped_reports`），
+  已用库存仍记消耗。
+- 负责班组逐格确认底面准备完成分钟（须 ≥ 剥除分钟，只能确认一次）。补回按原
+  层次从下到上：首道补涂以**本格底面准备完成分钟**为覆涂时间基准，其后以刚补回
+  的下层实涂结束分钟为准（仍走 `/layers/{id}/report`）。同单内同色带/转角相邻
+  补涂继续查完工差；修复区边缘与单外旧墙的接缝单独处理，不与单外实涂比较。
+- 补涂继承计划层的许可颜材与追溯要求：追溯层在底面准备后由负责班组按现有库存
+  规则**另取一份料**，凭据只用于本次补涂，实涂成功才结清；失败仍待结。
+- 工单未结时普通领单（`cell_under_repair`）与普通回报（`not_repair_crew`）不得
+  越过修复；`/schedule` 以 `blocked_by_repair` 列出因修复暂不可安排的待施工层。
+  全部涂层补回后工单自动结单，该区恢复普通施工。
+- 原回报人仍可按报告号订正**已剥除**实涂的时间：只改这份历史实涂的有效时间，
+  本格当前实涂与修复进度保持原样（返回 `on_wall:false`）；仍在墙上的实涂订正
+  照常重核后续施工（`on_wall:true`）。
+- 召回明细同时标注仍在墙与已剥除的实涂（`on_wall`/`stripped_by_repair_id`）；
+  复检名单只含仍在墙且命中生效召回的实涂。修复办理均带 `request_id` 幂等，
+  并在同一 `BEGIN IMMEDIATE` 事务内追加 `stock_events`（repair_create/
+  repair_prep/repair_complete），总账重放与并发/重启结果一致。
 
 ## 颜材库存、用料追溯与召回
 

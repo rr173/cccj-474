@@ -193,6 +193,14 @@ def claim_segment(conn, segment_id, crew, now):
                            {"status": seg["status"], "claimed_by": seg["claimed_by"]})
         cells = json.loads(seg["cells"])
         labels = json.loads(seg["labels"])
+        from . import repairs
+        blocked = []
+        for (cx, cy) in cells:
+            blk = repairs._open_repair_for_cell(conn, cx, cy)
+            if blk is not None:
+                blocked.append({"x": cx, "y": cy, "repair_id": blk["id"]})
+        if blocked:
+            raise ApiError(409, "cell_under_repair", {"cells": blocked})
         stale_layer = _segment_stale_layer(conn, cells, labels, now)
         if stale_layer is not None:
             conn.execute("UPDATE segments SET status='stale' WHERE id=?", (segment_id,))
@@ -252,10 +260,19 @@ def _report_layer_tx(conn, layer_id, crew, start, end, material_id, voucher_id):
     layer = conn.execute("SELECT * FROM layers WHERE id=?", (layer_id,)).fetchone()
     if layer is None:
         raise ApiError(404, "no_layer", {"layer_id": layer_id})
+    if layer["status"] == "repair":
+        return _report_repair_tx(conn, layer, crew, start, end, material_id, voucher_id)
     if layer["status"] == "done":
         raise ApiError(409, "already_done", {"layer_id": layer_id})
     if layer["status"] == "claimed" and layer["claimed_by"] != crew:
         raise ApiError(409, "claimed_by_other", {"claimed_by": layer["claimed_by"]})
+    if layer["status"] == "planned":
+        # ordinary work cannot overtake an unfinished repair on this cell
+        from . import repairs
+        blk = repairs._open_repair_for_cell(conn, layer["x"], layer["y"])
+        if blk is not None:
+            raise ApiError(409, "cell_under_repair",
+                           {"layer_id": layer_id, "repair_id": blk["id"]})
     if material_id not in json.loads(layer["materials"]):
         raise ApiError(400, "material_not_allowed", {"material_id": material_id})
     voucher = None
@@ -300,7 +317,8 @@ def _report_layer_tx(conn, layer_id, crew, start, end, material_id, voucher_id):
         raise ApiError(409, "lost_race", {"layer_id": layer_id})
     rid = conn.execute(
         "INSERT INTO reports(layer_id, crew, start_min, end_min, material_id,"
-        " voucher_id, created_at) VALUES (?,?,?,?,?,?,?)",
+        " voucher_id, kind, repair_id, on_wall, created_at)"
+        " VALUES (?,?,?,?,?,?,'normal',NULL,1,?)",
         (layer_id, crew, start, end, material_id,
          voucher["id"] if voucher else None, _now_iso())).lastrowid
     conn.execute("UPDATE layers SET report_id=? WHERE id=?", (rid, layer_id))
@@ -320,13 +338,137 @@ def _report_layer_tx(conn, layer_id, crew, start, end, material_id, voucher_id):
             "source_status": "traced" if voucher else "untraced"}
 
 
+# ---------------------------------------------------------------- repair re-coats
+
+def _report_repair_tx(conn, layer, crew, start, end, material_id, voucher_id):
+    """Re-coat a layer stripped by an open repair order.
+
+    Re-coats go bottom-up; the first re-coat of a cell uses its confirmed
+    substrate-preparation minute as the recoat time base, later coats use the
+    just-redone coat below. Band / corner finish-diff checks only compare
+    actuals redone inside the SAME repair order — the seam against the
+    untouched old wall is handled separately and never compared.
+    """
+    from . import repairs, stock
+    rl = conn.execute(
+        "SELECT * FROM repair_layers WHERE layer_id=? AND status='stripped'"
+        " ORDER BY repair_id LIMIT 1", (layer["id"],)).fetchone()
+    if rl is None:
+        raise ApiError(409, "layer_not_in_open_repair", {"layer_id": layer["id"]})
+    repair = conn.execute(
+        "SELECT * FROM repairs WHERE id=?", (rl["repair_id"],)).fetchone()
+    if repair["status"] != "open":
+        raise ApiError(409, "repair_not_open",
+                       {"repair_id": repair["id"], "status": repair["status"]})
+    if crew != repair["crew"]:
+        raise ApiError(403, "not_repair_crew",
+                       {"repair_id": repair["id"], "repair_crew": repair["crew"]})
+    if material_id not in json.loads(layer["materials"]):
+        raise ApiError(400, "material_not_allowed", {"material_id": material_id})
+    rc = repairs._repair_cell_row(conn, repair["id"], layer["x"], layer["y"])
+    if rc["prep_min"] is None:
+        raise ApiError(409, "substrate_not_ready",
+                       {"repair_id": repair["id"], "x": layer["x"], "y": layer["y"]})
+    voucher = None
+    if layer["traceable"]:
+        if voucher_id is None:
+            raise ApiError(409, "voucher_required", {"layer_id": layer["id"]})
+        voucher = stock.check_voucher_tx(conn, voucher_id, crew, layer["id"], material_id)
+    elif voucher_id is not None:
+        raise ApiError(409, "layer_not_traceable", {"layer_id": layer["id"]})
+
+    base_min = None  # recoat time base for this re-coat
+    lower_redone = conn.execute(
+        "SELECT rl2.*, l2.actual_end FROM repair_layers rl2"
+        " JOIN layers l2 ON l2.id=rl2.layer_id"
+        " WHERE rl2.repair_id=? AND rl2.x=? AND rl2.y=? AND rl2.seq<?",
+        (repair["id"], layer["x"], layer["y"], rl["seq"])).fetchall()
+    for low in lower_redone:
+        if low["status"] != "redone":
+            raise ApiError(409, "repair_order_broken",
+                           {"layer_id": layer["id"], "missing_layer_id": low["layer_id"]})
+        base_min = low["actual_end"]
+    if base_min is None:
+        # first re-coat on the exposed substrate of this cell
+        base_min = rc["prep_min"]
+    mv = material_version(conn, material_id, start)
+    gap = start - base_min
+    if gap < mv["min_recoat"] or gap > mv["max_recoat"]:
+        raise ApiError(409, "recoat_window", {
+            "gap": gap, "min_recoat": mv["min_recoat"],
+            "max_recoat": mv["max_recoat"], "recoat_base_min": base_min,
+            "version_valid_from": mv["valid_from"]})
+
+    # band / corner checks against re-coats of the SAME repair order only
+    repair_cells = {(c["x"], c["y"]) for c in conn.execute(
+        "SELECT x, y FROM repair_cells WHERE repair_id=?", (repair["id"],)).fetchall()}
+    for nb in band_neighbors(conn, layer["x"], layer["y"], layer["label"]):
+        if tuple(nb["cell"]) not in repair_cells:
+            continue  # seam with the old wall is handled separately
+        nx, ny = nb["cell"]
+        other = conn.execute(
+            "SELECT l.* FROM layers l JOIN repair_layers rl2 ON rl2.layer_id=l.id"
+            " WHERE rl2.repair_id=? AND l.x=? AND l.y=? AND l.label=?"
+            " AND rl2.status='redone' ORDER BY l.id LIMIT 1",
+            (repair["id"], nx, ny, layer["label"])).fetchone()
+        if other is None:
+            continue
+        window = pair_window(conn, nb, material_id, start,
+                             other["material_id"], other["actual_start"])
+        diff = abs(end - other["actual_end"])
+        if diff > window:
+            raise ApiError(409, "band_window", {
+                "diff": diff, "window": window, "other_layer_id": other["id"],
+                "other_end": other["actual_end"]})
+
+    cur = conn.execute(
+        "UPDATE layers SET status='done', actual_start=?, actual_end=?,"
+        " material_id=?, claimed_by=? WHERE id=? AND status='repair'",
+        (start, end, material_id, crew, layer["id"]))
+    if cur.rowcount == 0:
+        raise ApiError(409, "lost_race", {"layer_id": layer["id"]})
+    rid = conn.execute(
+        "INSERT INTO reports(layer_id, crew, start_min, end_min, material_id,"
+        " voucher_id, kind, repair_id, on_wall, created_at)"
+        " VALUES (?,?,?,?,?,?, 'repair', ?, 1, ?)",
+        (layer["id"], crew, start, end, material_id,
+         voucher["id"] if voucher else None, repair["id"], _now_iso())).lastrowid
+    conn.execute("UPDATE layers SET report_id=? WHERE id=?", (rid, layer["id"]))
+    conn.execute(
+        "UPDATE repair_layers SET status='redone', new_report_id=? WHERE id=?",
+        (rid, rl["id"]))
+    reinspect = False
+    if voucher is not None:
+        reinspect = stock.settle_voucher_tx(conn, voucher, rid)
+    completed = repairs.maybe_complete_repair_tx(conn, repair["id"])
+    receipt_id = _receipt(conn, "report", rid, {
+        "layer_id": layer["id"], "crew": crew, "start": start, "end": end,
+        "material_id": material_id, "repair_id": repair["id"],
+        "voucher_id": voucher["id"] if voucher else None,
+        "sources": stock._voucher_sources(conn, voucher["id"]) if voucher else [],
+        "traceable": bool(voucher), "repair_completed": completed})
+    return {"report_id": rid, "receipt_id": receipt_id, "layer_id": layer["id"],
+            "repair_id": repair["id"],
+            "voucher_id": voucher["id"] if voucher else None,
+            "reinspect": reinspect,
+            "sources": stock._voucher_sources(conn, voucher["id"]) if voucher else [],
+            "source_status": "traced" if voucher else "untraced",
+            "repair_completed": completed}
+
+
 # ---------------------------------------------------------------- corrections
 
 def revalidate_future(conn):
     """Re-check layers not yet painted against the (possibly corrected)
     actuals. Done layers are archived facts and are never reopened."""
     issues = []
-    rows = conn.execute("SELECT * FROM layers WHERE status!='done' ORDER BY id").fetchall()
+    from . import repairs
+    repair_cells = {(r["x"], r["y"]) for r in conn.execute(
+        "SELECT rc.x, rc.y FROM repair_cells rc JOIN repairs r ON r.id=rc.repair_id"
+        " WHERE r.status='open'").fetchall()}
+    rows = [r for r in conn.execute(
+        "SELECT * FROM layers WHERE status!='done' ORDER BY id").fetchall()
+        if (r["x"], r["y"]) not in repair_cells]
     for l in rows:
         prev = conn.execute(
             "SELECT * FROM layers WHERE x=? AND y=? AND seq<? ORDER BY seq DESC LIMIT 1",
@@ -373,19 +515,37 @@ def correct_report(conn, report_id, crew, start, end):
             raise ApiError(404, "no_report", {"report_id": report_id})
         if rep["crew"] != crew:
             raise ApiError(403, "only_original_reporter", {"report_crew": rep["crew"]})
-        layer = conn.execute("SELECT * FROM layers WHERE id=?", (rep["layer_id"],)).fetchone()
+        # the historical report times are always amended
+        conn.execute("UPDATE reports SET start_min=?, end_min=?, corrected=1 WHERE id=?",
+                     (start, end, report_id))
+        layer = conn.execute("SELECT * FROM layers WHERE id=?",
+                             (rep["layer_id"],)).fetchone()
+        if not rep["on_wall"] or layer["report_id"] != report_id:
+            # a stripped historical actual: only its archived effective times
+            # change; the cell's current actuals and the repair progress stay
+            # exactly as they are
+            cid = conn.execute(
+                "INSERT INTO corrections(report_id, crew, start_min, end_min, created_at)"
+                " VALUES (?,?,?,?,?)",
+                (report_id, crew, start, end, _now_iso())).lastrowid
+            receipt_id = _receipt(conn, "correction", cid, {
+                "report_id": report_id, "crew": crew, "start": start, "end": end,
+                "on_wall": False, "future_issues": []})
+            conn.commit()
+            return {"correction_id": cid, "receipt_id": receipt_id,
+                    "on_wall": False, "future_issues": []}
         conn.execute("UPDATE layers SET actual_start=?, actual_end=? WHERE id=?",
                      (start, end, layer["id"]))
-        conn.execute("UPDATE reports SET corrected=1 WHERE id=?", (report_id,))
         cid = conn.execute(
             "INSERT INTO corrections(report_id, crew, start_min, end_min, created_at)"
             " VALUES (?,?,?,?,?)", (report_id, crew, start, end, _now_iso())).lastrowid
         issues = revalidate_future(conn)
         receipt_id = _receipt(conn, "correction", cid, {
             "report_id": report_id, "crew": crew, "start": start, "end": end,
-            "future_issues": issues})
+            "on_wall": True, "future_issues": issues})
         conn.commit()
-        return {"correction_id": cid, "receipt_id": receipt_id, "future_issues": issues}
+        return {"correction_id": cid, "receipt_id": receipt_id,
+                "on_wall": True, "future_issues": issues}
     except Exception:
         if conn.in_transaction:
             conn.rollback()
@@ -398,7 +558,14 @@ def wall_state(conn):
     layers = [dict(r) for r in conn.execute(
         "SELECT * FROM layers ORDER BY y, x, seq").fetchall()]
     segments = [dict(r) for r in conn.execute("SELECT * FROM segments ORDER BY id").fetchall()]
-    return {"layers": layers, "segments": segments}
+    repairs = [dict(r) for r in conn.execute(
+        "SELECT * FROM repairs ORDER BY id").fetchall()]
+    # historical actuals that have been stripped off the wall remain queryable
+    stripped_reports = [dict(r) for r in conn.execute(
+        "SELECT id, layer_id, crew, start_min, end_min, material_id, kind,"
+        " repair_id, corrected FROM reports WHERE on_wall=0 ORDER BY id").fetchall()]
+    return {"layers": layers, "segments": segments, "repairs": repairs,
+            "stripped_reports": stripped_reports}
 
 
 def get_receipt(conn, receipt_id):

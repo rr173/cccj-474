@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS layers(
   seq INTEGER NOT NULL,                 -- stacking order on the cell
   materials TEXT NOT NULL,              -- JSON list of usable material ids
   est_minutes INTEGER NOT NULL DEFAULT 30,
-  status TEXT NOT NULL DEFAULT 'planned',   -- planned | claimed | done
+  status TEXT NOT NULL DEFAULT 'planned',   -- planned | claimed | done | repair
   claimed_by TEXT,
   actual_start INTEGER, actual_end INTEGER,
   material_id INTEGER, report_id INTEGER,
@@ -75,7 +75,43 @@ CREATE TABLE IF NOT EXISTS reports(
   start_min INTEGER NOT NULL, end_min INTEGER NOT NULL,
   material_id INTEGER NOT NULL,
   corrected INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL DEFAULT 'normal',     -- normal | repair (re-coat inside a repair order)
+  repair_id INTEGER,                       -- repair that stripped it / repair that created it
+  on_wall INTEGER NOT NULL DEFAULT 1,      -- 1 = currently on the wall, 0 = stripped history
   created_at TEXT NOT NULL);
+
+-- ============================================================ repair work orders
+-- A repair order records one accepted stripping job over one or more cells.
+-- The specified layer and every on-wall coat above it leave the wall, but the
+-- original reports / receipts / consumed stock are retained as history.
+CREATE TABLE IF NOT EXISTS repairs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  crew TEXT NOT NULL,                     -- crew responsible for prep and re-coats
+  strip_min INTEGER NOT NULL,             -- actual stripping minute (one per order)
+  status TEXT NOT NULL DEFAULT 'open',    -- open | done (auto-closed when every coat is back)
+  created_at TEXT NOT NULL,
+  completed_at TEXT);
+
+CREATE TABLE IF NOT EXISTS repair_cells(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repair_id INTEGER NOT NULL REFERENCES repairs(id),
+  x INTEGER NOT NULL, y INTEGER NOT NULL,
+  lowest_layer_id INTEGER NOT NULL,       -- lowest planned layer stripped in this cell
+  top_report_id INTEGER NOT NULL,         -- pre-strip topmost on-wall actual report
+  prep_min INTEGER,                       -- substrate preparation completion minute
+  status TEXT NOT NULL DEFAULT 'stripped',-- stripped | ready | redone
+  UNIQUE(repair_id, x, y));
+
+CREATE TABLE IF NOT EXISTS repair_layers(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repair_id INTEGER NOT NULL REFERENCES repairs(id),
+  layer_id INTEGER NOT NULL REFERENCES layers(id),
+  x INTEGER NOT NULL, y INTEGER NOT NULL,
+  seq INTEGER NOT NULL,
+  original_report_id INTEGER NOT NULL,    -- historical actual stripped off the wall
+  new_report_id INTEGER,                  -- re-coat actual once redone
+  status TEXT NOT NULL DEFAULT 'stripped',-- stripped | redone
+  UNIQUE(repair_id, layer_id));
 
 CREATE TABLE IF NOT EXISTS corrections(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -86,7 +122,7 @@ CREATE TABLE IF NOT EXISTS corrections(
 
 CREATE TABLE IF NOT EXISTS receipts(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  kind TEXT NOT NULL,                   -- segment | claim | report | correction | stale
+  kind TEXT NOT NULL,                   -- segment | claim | report | correction | stale | repair | repair_prep
   ref_id INTEGER NOT NULL,
   payload TEXT NOT NULL,
   sha TEXT NOT NULL,
@@ -173,13 +209,19 @@ CREATE TABLE IF NOT EXISTS idempotent_requests(
 
 
 def migrate(conn):
-    """Upgrade older databases with columns added for traceability."""
+    """Upgrade older databases with columns added for traceability and repairs."""
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(layers)")}
     if "traceable" not in cols:
         conn.execute("ALTER TABLE layers ADD COLUMN traceable INTEGER NOT NULL DEFAULT 0")
     rcols = {r["name"] for r in conn.execute("PRAGMA table_info(reports)")}
     if "voucher_id" not in rcols:
         conn.execute("ALTER TABLE reports ADD COLUMN voucher_id INTEGER")
+    if "kind" not in rcols:
+        conn.execute("ALTER TABLE reports ADD COLUMN kind TEXT NOT NULL DEFAULT 'normal'")
+    if "repair_id" not in rcols:
+        conn.execute("ALTER TABLE reports ADD COLUMN repair_id INTEGER")
+    if "on_wall" not in rcols:
+        conn.execute("ALTER TABLE reports ADD COLUMN on_wall INTEGER NOT NULL DEFAULT 1")
 
 
 def connect(path):
