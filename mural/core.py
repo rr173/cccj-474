@@ -90,11 +90,12 @@ def init_wall(conn, width, height):
     return True
 
 
-def add_layer(conn, x, y, label, seq, materials, est_minutes=30):
+def add_layer(conn, x, y, label, seq, materials, est_minutes=30, traceable=False):
     conn.execute("INSERT OR IGNORE INTO cells(x, y) VALUES (?,?)", (x, y))
     cur = conn.execute(
-        "INSERT INTO layers(x, y, label, seq, materials, est_minutes) VALUES (?,?,?,?,?,?)",
-        (x, y, label, seq, json.dumps(materials), est_minutes))
+        "INSERT INTO layers(x, y, label, seq, materials, est_minutes, traceable)"
+        " VALUES (?,?,?,?,?,?,?)",
+        (x, y, label, seq, json.dumps(materials), est_minutes, 1 if traceable else 0))
     return cur.lastrowid
 
 
@@ -230,66 +231,93 @@ def report_layer(conn, layer_id, crew, start, end, material_id):
     """Archive an actual coating. Validates recoat gap (version at this
     layer's start) and same-colour band finish-diff (version at the later
     start). Only one actual claim per layer can succeed."""
-    if end <= start:
-        raise ApiError(400, "bad_interval", {"start": start, "end": end})
     conn.execute("BEGIN IMMEDIATE")
     try:
-        layer = conn.execute("SELECT * FROM layers WHERE id=?", (layer_id,)).fetchone()
-        if layer is None:
-            raise ApiError(404, "no_layer", {"layer_id": layer_id})
-        if layer["status"] == "done":
-            raise ApiError(409, "already_done", {"layer_id": layer_id})
-        if layer["status"] == "claimed" and layer["claimed_by"] != crew:
-            raise ApiError(409, "claimed_by_other", {"claimed_by": layer["claimed_by"]})
-        if material_id not in json.loads(layer["materials"]):
-            raise ApiError(400, "material_not_allowed", {"material_id": material_id})
-        prev = conn.execute(
-            "SELECT * FROM layers WHERE x=? AND y=? AND seq<? ORDER BY seq DESC LIMIT 1",
-            (layer["x"], layer["y"], layer["seq"])).fetchone()
-        if prev is not None and prev["status"] != "done":
-            raise ApiError(409, "missing_prev", {"prev_layer_id": prev["id"]})
-        if prev is not None:
-            mv = material_version(conn, material_id, start)  # version at NEW layer's start
-            gap = start - prev["actual_end"]
-            if gap < mv["min_recoat"] or gap > mv["max_recoat"]:
-                raise ApiError(409, "recoat_window", {
-                    "gap": gap, "min_recoat": mv["min_recoat"],
-                    "max_recoat": mv["max_recoat"], "prev_layer_id": prev["id"],
-                    "version_valid_from": mv["valid_from"]})
-        for nb in band_neighbors(conn, layer["x"], layer["y"], layer["label"]):
-            nx, ny = nb["cell"]
-            other = conn.execute(
-                "SELECT * FROM layers WHERE x=? AND y=? AND label=? AND status='done'",
-                (nx, ny, layer["label"])).fetchone()
-            if other is None:
-                continue
-            window = pair_window(conn, nb, material_id, start,
-                                 other["material_id"], other["actual_start"])
-            diff = abs(end - other["actual_end"])
-            if diff > window:
-                raise ApiError(409, "band_window", {
-                    "diff": diff, "window": window, "other_layer_id": other["id"],
-                    "other_end": other["actual_end"]})
-        cur = conn.execute(
-            "UPDATE layers SET status='done', actual_start=?, actual_end=?, material_id=?,"
-            " claimed_by=COALESCE(claimed_by, ?) WHERE id=? AND status!='done'",
-            (start, end, material_id, crew, layer_id))
-        if cur.rowcount == 0:
-            raise ApiError(409, "lost_race", {"layer_id": layer_id})
-        rid = conn.execute(
-            "INSERT INTO reports(layer_id, crew, start_min, end_min, material_id, created_at)"
-            " VALUES (?,?,?,?,?,?)",
-            (layer_id, crew, start, end, material_id, _now_iso())).lastrowid
-        conn.execute("UPDATE layers SET report_id=? WHERE id=?", (rid, layer_id))
-        receipt_id = _receipt(conn, "report", rid, {
-            "layer_id": layer_id, "crew": crew, "start": start, "end": end,
-            "material_id": material_id})
+        out = _report_layer_tx(conn, layer_id, crew, start, end, material_id, None)
         conn.commit()
-        return {"report_id": rid, "receipt_id": receipt_id, "layer_id": layer_id}
+        return out
     except Exception:
         if conn.in_transaction:
             conn.rollback()
         raise
+
+
+def _report_layer_tx(conn, layer_id, crew, start, end, material_id, voucher_id):
+    """Transactional body. With `voucher_id` the traceable layer report must
+    settle that open, matching, same-crew voucher; a failed validation leaves
+    the voucher open so the crew can keep working it."""
+    from . import stock  # lazy import: stock imports core
+    if end <= start:
+        raise ApiError(400, "bad_interval", {"start": start, "end": end})
+    layer = conn.execute("SELECT * FROM layers WHERE id=?", (layer_id,)).fetchone()
+    if layer is None:
+        raise ApiError(404, "no_layer", {"layer_id": layer_id})
+    if layer["status"] == "done":
+        raise ApiError(409, "already_done", {"layer_id": layer_id})
+    if layer["status"] == "claimed" and layer["claimed_by"] != crew:
+        raise ApiError(409, "claimed_by_other", {"claimed_by": layer["claimed_by"]})
+    if material_id not in json.loads(layer["materials"]):
+        raise ApiError(400, "material_not_allowed", {"material_id": material_id})
+    voucher = None
+    if layer["traceable"]:
+        if voucher_id is None:
+            raise ApiError(409, "voucher_required", {"layer_id": layer_id})
+        voucher = stock.check_voucher_tx(conn, voucher_id, crew, layer_id, material_id)
+    elif voucher_id is not None:
+        raise ApiError(409, "layer_not_traceable", {"layer_id": layer_id})
+    prev = conn.execute(
+        "SELECT * FROM layers WHERE x=? AND y=? AND seq<? ORDER BY seq DESC LIMIT 1",
+        (layer["x"], layer["y"], layer["seq"])).fetchone()
+    if prev is not None and prev["status"] != "done":
+        raise ApiError(409, "missing_prev", {"prev_layer_id": prev["id"]})
+    if prev is not None:
+        mv = material_version(conn, material_id, start)  # version at NEW layer's start
+        gap = start - prev["actual_end"]
+        if gap < mv["min_recoat"] or gap > mv["max_recoat"]:
+            raise ApiError(409, "recoat_window", {
+                "gap": gap, "min_recoat": mv["min_recoat"],
+                "max_recoat": mv["max_recoat"], "prev_layer_id": prev["id"],
+                "version_valid_from": mv["valid_from"]})
+    for nb in band_neighbors(conn, layer["x"], layer["y"], layer["label"]):
+        nx, ny = nb["cell"]
+        other = conn.execute(
+            "SELECT * FROM layers WHERE x=? AND y=? AND label=? AND status='done'",
+            (nx, ny, layer["label"])).fetchone()
+        if other is None:
+            continue
+        window = pair_window(conn, nb, material_id, start,
+                             other["material_id"], other["actual_start"])
+        diff = abs(end - other["actual_end"])
+        if diff > window:
+            raise ApiError(409, "band_window", {
+                "diff": diff, "window": window, "other_layer_id": other["id"],
+                "other_end": other["actual_end"]})
+    cur = conn.execute(
+        "UPDATE layers SET status='done', actual_start=?, actual_end=?, material_id=?,"
+        " claimed_by=COALESCE(claimed_by, ?) WHERE id=? AND status!='done'",
+        (start, end, material_id, crew, layer_id))
+    if cur.rowcount == 0:
+        raise ApiError(409, "lost_race", {"layer_id": layer_id})
+    rid = conn.execute(
+        "INSERT INTO reports(layer_id, crew, start_min, end_min, material_id,"
+        " voucher_id, created_at) VALUES (?,?,?,?,?,?,?)",
+        (layer_id, crew, start, end, material_id,
+         voucher["id"] if voucher else None, _now_iso())).lastrowid
+    conn.execute("UPDATE layers SET report_id=? WHERE id=?", (rid, layer_id))
+    reinspect = False
+    if voucher is not None:
+        reinspect = stock.settle_voucher_tx(conn, voucher, rid)
+    receipt_id = _receipt(conn, "report", rid, {
+        "layer_id": layer_id, "crew": crew, "start": start, "end": end,
+        "material_id": material_id,
+        "voucher_id": voucher["id"] if voucher else None,
+        "sources": stock._voucher_sources(conn, voucher["id"]) if voucher else [],
+        "traceable": bool(voucher)})
+    return {"report_id": rid, "receipt_id": receipt_id, "layer_id": layer_id,
+            "voucher_id": voucher["id"] if voucher else None,
+            "reinspect": reinspect,
+            "sources": stock._voucher_sources(conn, voucher["id"]) if voucher else [],
+            "source_status": "traced" if voucher else "untraced"}
 
 
 # ---------------------------------------------------------------- corrections

@@ -4,8 +4,9 @@ import json
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
 
-from . import core, scheduler
+from . import core, scheduler, stock
 from .db import connect, init
 
 
@@ -37,7 +38,7 @@ def _routes():
     route("POST", r"/layers",
           lambda c, b: {"layer_id": core.add_layer(
               c, b["x"], b["y"], b["label"], b["seq"], b["materials"],
-              b.get("est_minutes", 30))})
+              b.get("est_minutes", 30), b.get("traceable", False))})
     route("POST", r"/bands",
           lambda c, b: {"band_id": core.add_band(
               c, b["name"], b["color"], b["layer_label"], b["cells"])})
@@ -49,11 +50,37 @@ def _routes():
     route("POST", r"/segments/(?P<sid>\d+)/claim",
           lambda c, b, sid: core.claim_segment(c, int(sid), b["crew"], b["now"]))
     route("POST", r"/layers/(?P<lid>\d+)/report",
-          lambda c, b, lid: core.report_layer(
-              c, int(lid), b["crew"], b["start"], b["end"], b["material_id"]))
+          lambda c, b, lid: stock.report_dispatch(c, b, int(lid)))
     route("POST", r"/reports/(?P<rid>\d+)/correction",
           lambda c, b, rid: core.correct_report(
               c, int(rid), b["crew"], b["start"], b["end"]))
+    # ------------------------------------------------ pigment stock / traceability
+    route("POST", r"/stock/inbound", lambda c, b: stock.inbound(c, b))
+    route("POST", r"/stock/mix", lambda c, b: stock.mix(c, b))
+    route("POST", r"/stock/issue", lambda c, b: stock.issue(c, b))
+    route("POST", r"/stock/return", lambda c, b: stock.return_container(c, b))
+    route("POST", r"/trace/vouchers", lambda c, b: stock.draw_voucher(c, b))
+    route("POST", r"/trace/vouchers/(?P<vid>\d+)/return",
+          lambda c, b, vid: stock.return_voucher(c, int(vid), b))
+    route("POST", r"/recalls", lambda c, b: stock.start_recall(c, b))
+    route("POST", r"/recalls/(?P<rid>\d+)/lift",
+          lambda c, b, rid: stock.lift_recall(c, int(rid), b))
+    route("GET", r"/stock/containers",
+          lambda c, b: stock.list_containers(
+              c, b.get("holder"),
+              None if b.get("quarantined") is None else b["quarantined"] in (1, "1", True)))
+    route("GET", r"/stock/containers/(?P<code>[^/]+)",
+          lambda c, b, code: stock.get_container(c, code))
+    route("GET", r"/trace/vouchers",
+          lambda c, b: stock.list_vouchers(c, b.get("status"), b.get("crew")))
+    route("GET", r"/recalls",
+          lambda c, b: stock.list_recalls(
+              c, None if b.get("active") is None else b["active"] in (1, "1", True)))
+    route("GET", r"/recalls/(?P<rid>\d+)",
+          lambda c, b, rid: stock.recall_detail(c, int(rid)))
+    route("GET", r"/reinspection", lambda c, b: stock.reinspection_list(c))
+    route("GET", r"/stock/ledger", lambda c, b: stock.ledger(c))
+    route("GET", r"/stock/reconcile", lambda c, b: stock.reconcile(c))
     route("POST", r"/schedule",
           lambda c, b: scheduler.schedule(
               c, b["now"], b.get("deadline"), b.get("shift_ids", []),
@@ -86,7 +113,8 @@ def make_handler(app):
             self.wfile.write(data)
 
         def _dispatch(self, method):
-            path = self.path.split("?")[0]
+            path, _, query = self.path.partition("?")
+            params = {k: v[-1] for k, v in parse_qs(query).items()}
             for m, rx, fn in ROUTES:
                 if m != method:
                     continue
@@ -94,7 +122,7 @@ def make_handler(app):
                 if not match:
                     continue
                 try:
-                    body = self._body() if method == "POST" else {}
+                    body = self._body() if method == "POST" else params
                     with app.lock:
                         out = fn(app.conn, body, **match.groupdict())
                     self._send(200, out)
