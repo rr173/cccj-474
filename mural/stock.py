@@ -205,8 +205,13 @@ def _inbound_tx(conn, b):
         "container_code": code, "material_id": material_id, "grams": grams,
         "supplier": supplier, "batch_no": batch_no, "batch_id": batch_id,
         "holder": WAREHOUSE, "quarantined": quarantined})
+    from . import transfer
+    bottle_guid = None
+    if transfer.site_id_or_none(conn) is not None:
+        bottle_guid = transfer.ensure_bottle_guid(conn, code)
     return {"container_code": code, "batch_id": batch_id, "balance": grams,
-            "holder": WAREHOUSE, "quarantined": bool(quarantined)}
+            "holder": WAREHOUSE, "quarantined": bool(quarantined),
+            "bottle_guid": bottle_guid}
 
 
 def inbound(conn, body):
@@ -229,6 +234,10 @@ def _mix_tx(conn, b):
         c = _container(conn, code)
         if c["quarantined"]:
             raise ApiError(409, "container_quarantined", {"container_code": code})
+        if c["disposition"] != "local":
+            raise ApiError(409, "container_in_transfer", {
+                "container_code": code, "disposition": c["disposition"],
+                "transfer_no": c["transfer_no"]})
         if holder is None:
             holder, material_id = c["holder"], c["material_id"]
         elif c["holder"] != holder or c["material_id"] != material_id:
@@ -264,6 +273,10 @@ def _mix_tx(conn, b):
             "INSERT INTO container_sources(container_code, batch_id, grams) VALUES (?,?,?)",
             (new_code, batch_id, g))
     quarantined = _recompute_quarantine(conn, new_code)
+    from . import transfer
+    bottle_guid = None
+    if transfer.site_id_or_none(conn) is not None:
+        bottle_guid = transfer.ensure_bottle_guid(conn, new_code)
     _event(conn, "mix", {
         "new_container_code": new_code, "material_id": material_id,
         "holder": holder, "grams": total,
@@ -272,6 +285,7 @@ def _mix_tx(conn, b):
         "quarantined": bool(quarantined)})
     return {"new_container_code": new_code, "balance": total, "holder": holder,
             "material_id": material_id, "quarantined": bool(quarantined),
+            "bottle_guid": bottle_guid,
             "sources": _container_sources(conn, new_code)}
 
 
@@ -286,6 +300,10 @@ def _issue_tx(conn, b):
     c = _container(conn, code)
     if c["quarantined"]:
         raise ApiError(409, "container_quarantined", {"container_code": code})
+    if c["disposition"] != "local":
+        raise ApiError(409, "container_in_transfer", {
+            "container_code": code, "disposition": c["disposition"],
+            "transfer_no": c["transfer_no"]})
     if c["holder"] != WAREHOUSE:
         raise ApiError(409, "not_in_warehouse",
                        {"container_code": code, "holder": c["holder"]})
@@ -369,6 +387,10 @@ def _draw_voucher_tx(conn, b):
         c = _container(conn, code)
         if c["quarantined"]:
             raise ApiError(409, "container_quarantined", {"container_code": code})
+        if c["disposition"] != "local":
+            raise ApiError(409, "container_in_transfer", {
+                "container_code": code, "disposition": c["disposition"],
+                "transfer_no": c["transfer_no"]})
         if c["holder"] != crew:
             raise ApiError(403, "not_container_holder",
                            {"container_code": code, "holder": c["holder"], "crew": crew})
@@ -481,6 +503,10 @@ def _return_voucher_tx(conn, voucher_id, b):
     quarantined = _recompute_quarantine(conn, new_code)
     conn.execute("UPDATE vouchers SET status='returned', container_code=? WHERE id=?",
                  (new_code, voucher_id))
+    from . import transfer
+    bottle_guid = None
+    if transfer.site_id_or_none(conn) is not None:
+        bottle_guid = transfer.ensure_bottle_guid(conn, new_code)
     _event(conn, "voucher_return", {
         "voucher_id": voucher_id, "new_container_code": new_code,
         "grams": v["grams"], "quarantined": bool(quarantined),
@@ -488,6 +514,7 @@ def _return_voucher_tx(conn, voucher_id, b):
     return {"voucher_id": voucher_id, "status": "returned",
             "new_container_code": new_code, "holder": WAREHOUSE,
             "balance": v["grams"], "quarantined": bool(quarantined),
+            "bottle_guid": bottle_guid,
             "sources": sources}
 
 
@@ -582,7 +609,7 @@ def lift_recall(conn, recall_id, body):
 
 # ---------------------------------------------------------------- queries
 
-def list_containers(conn, holder=None, quarantined=None):
+def list_containers(conn, holder=None, quarantined=None, disposition=None):
     sql = "SELECT * FROM containers WHERE 1=1"
     args = []
     if holder is not None:
@@ -591,6 +618,9 @@ def list_containers(conn, holder=None, quarantined=None):
     if quarantined is not None:
         sql += " AND quarantined=?"
         args.append(1 if quarantined else 0)
+    if disposition is not None:
+        sql += " AND disposition=?"
+        args.append(disposition)
     out = []
     for r in conn.execute(sql + " ORDER BY code", args).fetchall():
         item = dict(r)
@@ -751,11 +781,18 @@ def reconcile(conn):
     flags match the active recalls, and that vouchers ended consistently."""
     problems = []
     state = {}
+    site_row = conn.execute(
+        "SELECT * FROM site_config WHERE id=1").fetchone()
     for ev in conn.execute("SELECT * FROM stock_events ORDER BY id").fetchall():
         d = json.loads(ev["detail"])
         kind = ev["kind"]
         if kind == "inbound":
             state[d["container_code"]] = {"balance": d["grams"], "holder": d["holder"]}
+        elif kind == "migration_seed":
+            # replay baseline for a container that predates the ledger
+            state[d["container_code"]] = {
+                "balance": d["balance"], "holder": d["holder"],
+                "disposition": d.get("disposition", "local")}
         elif kind == "mix":
             for inp in d["inputs"]:
                 st = state.get(inp["container_code"])
@@ -785,6 +822,26 @@ def reconcile(conn):
                                      "container_code": dec["container_code"]})
         elif kind == "voucher_return":
             state[d["new_container_code"]] = {"balance": d["grams"], "holder": WAREHOUSE}
+        elif kind == "transfer_ship":
+            st = state.setdefault(d["container_code"],
+                                  {"balance": None, "holder": WAREHOUSE})
+            st["disposition"] = "transfer_out"
+        elif kind == "transfer_accept":
+            st = state.get(d["container_code"])
+            if st is not None:
+                st["disposition"] = "transferred"
+        elif kind == "transfer_reject":
+            st = state.get(d["container_code"])
+            if st is not None:
+                st["disposition"] = "transfer_out"
+        elif kind == "transfer_return":
+            st = state.get(d["container_code"])
+            if st is not None:
+                st["disposition"] = "local"
+        elif kind == "transfer_receive":
+            # a received bottle enters this site's warehouse under its local code
+            state[d["container_code"]] = {
+                "balance": d["grams"], "holder": WAREHOUSE, "disposition": "local"}
 
     for c in conn.execute("SELECT * FROM containers").fetchall():
         st = state.get(c["code"])
@@ -797,6 +854,16 @@ def reconcile(conn):
         if st["holder"] != c["holder"]:
             problems.append({"code": "holder_mismatch", "container_code": c["code"],
                              "ledger": st["holder"], "stored": c["holder"]})
+        if "disposition" in st and st["disposition"] != c["disposition"]:
+            problems.append({"code": "disposition_mismatch",
+                             "container_code": c["code"],
+                             "ledger": st["disposition"], "stored": c["disposition"]})
+        if c["disposition"] == "transfer_out" and not c["transfer_no"]:
+            problems.append({"code": "shipped_without_transfer",
+                             "container_code": c["code"]})
+        if site_row is not None and not c["bottle_guid"]:
+            problems.append({"code": "missing_bottle_identity",
+                             "container_code": c["code"]})
         srcs = _container_sources(conn, c["code"])
         expected_q = 1 if _source_recall_names(conn, srcs) else 0
         if expected_q != c["quarantined"]:
@@ -805,6 +872,52 @@ def reconcile(conn):
                              "expected": expected_q})
         if not srcs:
             problems.append({"code": "no_provenance", "container_code": c["code"]})
+
+    if site_row is not None:
+        site_id = site_row["site_id"]
+        # every transfer lock must agree with the container disposition
+        for tb in conn.execute(
+                "SELECT tb.*, c.disposition c_disp FROM transfer_bottles tb"
+                " LEFT JOIN containers c ON c.code=tb.container_code").fetchall():
+            if tb["status"] in ("in_transit", "rejected"):
+                if tb["c_disp"] != "transfer_out":
+                    problems.append({"code": "transfer_lock_mismatch",
+                                     "transfer_no": tb["transfer_no"],
+                                     "container_code": tb["container_code"],
+                                     "stored": tb["c_disp"]})
+            elif tb["status"] == "accepted":
+                if tb["c_disp"] != "transferred":
+                    problems.append({"code": "transfer_lock_mismatch",
+                                     "transfer_no": tb["transfer_no"],
+                                     "container_code": tb["container_code"],
+                                     "stored": tb["c_disp"]})
+            elif tb["status"] == "returned":
+                if tb["c_disp"] != "local":
+                    problems.append({"code": "transfer_lock_mismatch",
+                                     "transfer_no": tb["transfer_no"],
+                                     "container_code": tb["container_code"],
+                                     "stored": tb["c_disp"]})
+        # each local bottle identity has an alias row for this site
+        for c in conn.execute(
+                "SELECT code, bottle_guid FROM containers"
+                " WHERE bottle_guid IS NOT NULL").fetchall():
+            alias = conn.execute(
+                "SELECT 1 FROM bottle_aliases WHERE bottle_guid=? AND site_id=?",
+                (c["bottle_guid"], site_id)).fetchone()
+            if alias is None:
+                problems.append({"code": "missing_bottle_alias",
+                                 "container_code": c["code"],
+                                 "bottle_guid": c["bottle_guid"]})
+        # receiver-side accepted bottles must exist locally as warehouse stock
+        for rb in conn.execute(
+                "SELECT * FROM transfer_receipt_bottles WHERE status='accepted'").fetchall():
+            c = conn.execute(
+                "SELECT * FROM containers WHERE code=?",
+                (rb["local_container_code"],)).fetchone()
+            if c is None or c["balance"] != rb["grams"] or c["holder"] != WAREHOUSE:
+                problems.append({"code": "accepted_bottle_not_in_stock",
+                                 "transfer_no": rb["transfer_no"],
+                                 "bottle_guid": rb["bottle_guid"]})
 
     for v in conn.execute("SELECT * FROM vouchers").fetchall():
         if v["status"] == "settled":

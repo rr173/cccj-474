@@ -205,6 +205,108 @@ CREATE TABLE IF NOT EXISTS idempotent_requests(
   body_hash TEXT NOT NULL,
   response TEXT NOT NULL,
   created_at TEXT NOT NULL);
+
+-- ============================================================ cross-site transfer
+-- Each database belongs to one stable site. The site id is configured once and
+-- never changes; physical bottle identities (bottle_guid) are derived from it.
+CREATE TABLE IF NOT EXISTS site_config(
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  site_id TEXT NOT NULL UNIQUE,
+  site_name TEXT,
+  configured_at TEXT NOT NULL);
+
+-- Cross-site physical identity of a bottle, mirrored independently on every
+-- site that has ever handled it. The guid survives hops and local re-coding.
+CREATE TABLE IF NOT EXISTS bottles(
+  bottle_guid TEXT PRIMARY KEY,
+  first_origin_site TEXT NOT NULL,
+  material_name TEXT NOT NULL,
+  first_seen_at TEXT NOT NULL);
+
+-- The local container code each site uses for the same physical bottle.
+-- Local codes may collide across sites; the (site, local code) pair is unique
+-- and every mapping keeps the local query path working.
+CREATE TABLE IF NOT EXISTS bottle_aliases(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  bottle_guid TEXT NOT NULL REFERENCES bottles(bottle_guid),
+  site_id TEXT NOT NULL,
+  local_container_code TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(bottle_guid, site_id),
+  UNIQUE(site_id, local_container_code));
+
+-- Sender side: one dispatch order. Whole bottles leave the warehouse but keep
+-- their rows; disposition on containers marks them undispatchable until the
+-- receiver result and, for rejects, the physical return are registered.
+CREATE TABLE IF NOT EXISTS transfers(
+  transfer_no TEXT PRIMARY KEY,
+  origin_site TEXT NOT NULL,
+  dest_site TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',      -- open | closed
+  manifest_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  closed_at TEXT);
+
+CREATE TABLE IF NOT EXISTS transfer_bottles(
+  transfer_no TEXT NOT NULL REFERENCES transfers(transfer_no),
+  bottle_guid TEXT NOT NULL,
+  container_code TEXT NOT NULL,
+  material_name TEXT NOT NULL,
+  grams INTEGER NOT NULL CHECK(grams > 0),
+  sources_json TEXT NOT NULL,
+  -- in_transit: shipped, no receiver decision yet
+  -- accepted:  handover completed at the receiver (bottle belongs there)
+  -- rejected:  receiver refused; physically still outside, awaiting return
+  -- returned:  physical return registered, bottle is usable at origin again
+  status TEXT NOT NULL DEFAULT 'in_transit',
+  result_file_hash TEXT,
+  decided_at TEXT,
+  returned_at TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(transfer_no, bottle_guid));
+
+-- a physical bottle can be locked by at most one unfinished dispatch
+CREATE UNIQUE INDEX IF NOT EXISTS bottle_active_transfer
+  ON transfer_bottles(bottle_guid)
+  WHERE status IN ('in_transit', 'rejected');
+
+-- Receiver side: accepted transfer files and per-bottle decisions. Partial
+-- arrivals are allowed: rows stay 'pending' until the bottle physically comes.
+CREATE TABLE IF NOT EXISTS transfer_receipts(
+  transfer_no TEXT PRIMARY KEY,
+  origin_site TEXT NOT NULL,
+  dest_site TEXT NOT NULL,
+  manifest_hash TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',      -- open | closed
+  created_at TEXT NOT NULL,
+  closed_at TEXT);
+
+CREATE TABLE IF NOT EXISTS transfer_receipt_bottles(
+  transfer_no TEXT NOT NULL REFERENCES transfer_receipts(transfer_no),
+  bottle_guid TEXT NOT NULL,
+  material_name TEXT NOT NULL,
+  grams INTEGER NOT NULL CHECK(grams > 0),
+  sources_json TEXT NOT NULL,
+  arrived INTEGER NOT NULL DEFAULT 0,
+  -- pending | accepted | rejected
+  status TEXT NOT NULL DEFAULT 'pending',
+  local_container_code TEXT,
+  reason TEXT,
+  arrived_at TEXT,
+  decided_at TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(transfer_no, bottle_guid));
+
+-- Every exchanged handover file is kept; repeated copies collapse on the hash.
+CREATE TABLE IF NOT EXISTS transfer_files(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  file_hash TEXT NOT NULL,
+  direction TEXT NOT NULL,                 -- export | import
+  file_type TEXT NOT NULL,                 -- manifest | result
+  transfer_no TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(file_hash, direction));
 """
 
 
@@ -222,6 +324,16 @@ def migrate(conn):
         conn.execute("ALTER TABLE reports ADD COLUMN repair_id INTEGER")
     if "on_wall" not in rcols:
         conn.execute("ALTER TABLE reports ADD COLUMN on_wall INTEGER NOT NULL DEFAULT 1")
+    ccols = {r["name"] for r in conn.execute("PRAGMA table_info(containers)")}
+    if "bottle_guid" not in ccols:
+        conn.execute("ALTER TABLE containers ADD COLUMN bottle_guid TEXT")
+    if "disposition" not in ccols:
+        # local: usable at this site; transfer_out: shipped in a dispatch
+        # (in_transit / rejected); the bottle can never be issued or re-sent
+        conn.execute("ALTER TABLE containers ADD COLUMN disposition"
+                     " TEXT NOT NULL DEFAULT 'local'")
+    if "transfer_no" not in ccols:
+        conn.execute("ALTER TABLE containers ADD COLUMN transfer_no TEXT")
 
 
 def connect(path):

@@ -13,6 +13,7 @@ python3 examples/relay_demo.py          # 示例一：本地多色带接力
 python3 examples/late_reschedule_demo.py# 示例二：迟到重排/修正/冲突
 python3 examples/recall_trace_demo.py   # 示例三：混料部分召回/退料/已用补报
 python3 examples/repair_demo.py         # 示例四：修复工单(保留底层/补回两层/订正旧报告)
+python3 examples/transfer_three_site_demo.py  # 示例五：三站跨库整瓶调拨(纯文件交接)
 ```
 
 ## 规则要点
@@ -117,3 +118,55 @@ python3 examples/repair_demo.py         # 示例四：修复工单(保留底层/
 | GET `/trace/vouchers[?status=&crew=]` | 凭据（待结命中召回者标 `on_site_blocked`） |
 | GET `/recalls[?active=]`, `/recalls/{id}`, `/reinspection` | 召回、召回核对视图、复检名单 |
 | GET `/stock/ledger`, `/stock/reconcile` | 办理事件总账、重放核对 |
+
+## 跨库整瓶调拨（离线文件交接）
+
+各库独立持有自己的 SQLite，不共享存储、不依赖在线协调；站点之间随实物
+拷贝 JSON 交接文件。文件分两类，均只携带**业务身份**（颜材名、供货方、
+批号，绝不含本地自增 id）并内置 `content_hash` 完整性校验：发货清单
+（`mural.transfer.manifest`）与收货结果（`mural.transfer.result`）。
+
+- **站点编号**：`/site/config` 一次配置、稳定不变；重复配置同号返回已办理
+  结果，改号报 `site_id_conflict`。配置时为旧库现存容器回填跨站实物身份。
+- **实物身份**：每瓶首次登记即得全局可识别的 `bottle_guid`
+  （`<首站编号>:<本地瓶号>`），随分装、转站、拒收、退回保持不变。本地瓶号
+  允许跨站冲突；`bottle_aliases` 同时保留本地查询与跨站对应。
+- **发货**：只能选本库未隔离、在库房、尚有余量且未在调拨中的整瓶；登记
+  唯一调拨单、目的站与实发事实。发出后容器 `disposition=transfer_out`，
+  不能分装、发料、取料或加入另一调拨，发货方也不能单方撤销。
+- **清单内容**：每瓶实际克重、颜材名、全部供货批次及各来源克数（来源克数
+  之和等于瓶重）。收货端按 `(供货方,批号)` 沿用原业务身份；两站同名颜材
+  视为同款；若本地该批号已绑定另一颜材，整单 `batch_material_conflict` 拒绝。
+- **收货**：只受理目的站为本站的清单（`wrong_destination` 拒绝）。按瓶登记
+  实际到货与整瓶签收/拒收，允许同一单分次办理；未到货不能签收
+  （`bottle_not_arrived`）。签收瓶以本地瓶号进入库房并经原有入口发料，隔离
+  状态按**收货库自己的召回规则**重算，即便到货即隔离也如实记录；拒收瓶不
+  产生任何可用库存。
+- **拒收返库**：拒收瓶只有在发货库据实登记已运回（`/transfers/returns`），
+  且能凭已校验的收货结果证明其未进入收货库可用库存后，才在发货库重新入库。
+- **续转第三站**：完成交接的瓶可在收货库继续发料、分装或再调拨；其
+  `bottle_guid` 不变。旧清单重送只返回已办理结果，已耗用或已转走的库存不会
+  因旧文件重现（`bottle_already_known` / 幂等重放，且不新增容器）。
+- **断点续传**：实际到货、决策与每份交接文件都持久化。重复拷贝、乱序结果、
+  任意提交后重启，均以同一调拨号 + 实物身份幂等收敛，返回已办理结果；内容
+  冲突、目的站不符、哈希被篡改一律拒绝，同一瓶不可能在两个库同时可支配。
+- 发货侧可按瓶查清 `in_transit`（已发待处理）/ `accepted`（已交接）/
+  `rejected`（拒收待运回）/ `returned`（已实际退回）；收货侧用
+  `awaiting_arrival_guids`、`awaiting_decision_guids` 查询还欠缺的办理。
+- 所有调拨办理在同一 `BEGIN IMMEDIATE` 事务内追加 `stock_events`
+  （transfer_ship/accept/reject/return/receive…），`/stock/reconcile` 一并
+  核对处置状态、调拨锁定与实物身份别名。
+
+| 方法/路径 | 说明 |
+|---|---|
+| POST `/site/config`，GET `/site` | 配置/查询稳定站点编号（旧容器回填身份） |
+| POST `/transfers` | 发货库登记调拨单并锁定整瓶（幂等，改内容报冲突） |
+| GET `/transfers`，`/transfers/{no}` | 发货箱清单、单内各瓶状态（待处理/交接/拒收/退回） |
+| GET `/transfers/{no}/manifest` | 导出稳定可重复拷贝的发货清单文件 |
+| POST `/transfers/import-result` | 发货库吸收收货结果文件（多轮/乱序/重送幂等） |
+| POST `/transfers/returns` | 据实登记拒收瓶的实际运回并重新入库 |
+| POST `/transfers/intake` | 收货库受理清单，登记分次到货与整瓶签收/拒收 |
+| GET `/transfer-inbox`，`/transfer-inbox/{no}` | 收货箱、欠缺到货/待决策清单 |
+| GET `/transfer-inbox/{no}/result` | 导出当前轮结果文件（同轮重导字节一致） |
+| GET `/bottles/{guid}` | 实物身份：本站别名、本地容器与全量交接历史 |
+| GET `/transfer-files`，`/transfer-files/{id}` | 已持久化的交接文件审计与原件取回 |

@@ -6,7 +6,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
-from . import core, repairs, scheduler, stock
+from . import core, repairs, scheduler, stock, transfer
 from .db import connect, init
 
 
@@ -76,7 +76,8 @@ def _routes():
     route("GET", r"/stock/containers",
           lambda c, b: stock.list_containers(
               c, b.get("holder"),
-              None if b.get("quarantined") is None else b["quarantined"] in (1, "1", True)))
+              None if b.get("quarantined") is None else b["quarantined"] in (1, "1", True),
+              b.get("disposition")))
     route("GET", r"/stock/containers/(?P<code>[^/]+)",
           lambda c, b, code: stock.get_container(c, code))
     route("GET", r"/trace/vouchers",
@@ -89,6 +90,37 @@ def _routes():
     route("GET", r"/reinspection", lambda c, b: stock.reinspection_list(c))
     route("GET", r"/stock/ledger", lambda c, b: stock.ledger(c))
     route("GET", r"/stock/reconcile", lambda c, b: stock.reconcile(c))
+    # ------------------------------------------------ cross-site transfer
+    route("POST", r"/site/config", lambda c, b: transfer.configure_site(c, b))
+    route("GET", r"/site", lambda c, b: transfer.get_site(c))
+    # sender side
+    route("POST", r"/transfers", lambda c, b: transfer.create_transfer(c, b))
+    route("GET", r"/transfers",
+          lambda c, b: transfer.list_transfers(c, b.get("status")))
+    route("GET", r"/transfers/(?P<no>[^/]+)/manifest",
+          lambda c, b, no: transfer.export_manifest(c, no))
+    route("POST", r"/transfers/import-result",
+          lambda c, b: transfer.import_result(c, b))
+    route("POST", r"/transfers/returns",
+          lambda c, b: transfer.register_return(c, b))
+    route("GET", r"/transfers/(?P<no>[^/]+)",
+          lambda c, b, no: transfer._sender_detail(c, no))
+    # receiver side
+    route("POST", r"/transfers/intake",
+          lambda c, b: transfer.intake_manifest(c, b))
+    route("GET", r"/transfer-inbox",
+          lambda c, b: transfer.list_inbox(c, b.get("status")))
+    route("GET", r"/transfer-inbox/(?P<no>[^/]+)",
+          lambda c, b, no: transfer._receipt_detail(c, no))
+    route("GET", r"/transfer-inbox/(?P<no>[^/]+)/result",
+          lambda c, b, no: transfer.export_result(c, no))
+    # identity / audit
+    route("GET", r"/bottles/(?P<guid>[^/]+)",
+          lambda c, b, guid: transfer.bottle_lookup(c, guid))
+    route("GET", r"/transfer-files",
+          lambda c, b: transfer.list_files(c, b.get("transfer_no")))
+    route("GET", r"/transfer-files/(?P<fid>\d+)",
+          lambda c, b, fid: transfer.get_file(c, int(fid)))
     route("POST", r"/schedule",
           lambda c, b: scheduler.schedule(
               c, b["now"], b.get("deadline"), b.get("shift_ids", []),
